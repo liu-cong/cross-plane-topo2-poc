@@ -35,6 +35,24 @@ Evaluated live on `gke_conliu-gke-dev_europe-west4-a_llmd-substrate-poc`
 
 ![Live GKE Topology 2 Latency and Cross-Plane Telemetry](docs/images/live_gke_topo2_latency_and_planes.png)
 
+## Live Open-Source Frontends (LibreChat, google/adk-web, kagent)
+
+Three open-source agent UIs run live on GKE (`xplane-topo2` and `kagent`) backed
+by `Qwen/Qwen3-32B` (`8x A100`), `xplane`, real gVisor `topo2-exec-actor`
+sandboxes, and `topo2-stateless-pool`:
+
+| Frontend | License | Wiring & Manifests |
+| --- | --- | --- |
+| **LibreChat** | `MIT` | OpenAI custom endpoint via `chat-gateway/` (`topo2-chat-gateway`, models `topo2-qwen3-32b-gvisor` & `topo2-qwen3-32b-async`) in [`deploy/gke/03-chat-gateway-and-frontends.yaml`](deploy/gke/03-chat-gateway-and-frontends.yaml) |
+| **`google/adk-web`** | `Apache-2.0` | Native ADK `LlmAgent` (`adk-agent/topo2_agent/`) calling `Qwen/Qwen3-32B` via LiteLLM + real async `xplane` tools (`run_sandbox_shell`, `read_sandbox_file`, `web_search_stateless`) in [`deploy/gke/03-chat-gateway-and-frontends.yaml`](deploy/gke/03-chat-gateway-and-frontends.yaml) |
+| **kagent** | `Apache-2.0` | CNCF Sandbox `kagent` `v0.10.7` (`Agent` CRD `topo2-coding-agent` wired to `topo2-chat-gateway` OpenAI/A2A) in [`deploy/gke/04-kagent/`](deploy/gke/04-kagent/) |
+
+![LibreChat Live GKE Topology 2 E2E](docs/images/e2e_topo2_librechat.png)
+
+![google/adk-web Live GKE Topology 2 E2E](docs/images/e2e_topo2_adk_web.png)
+
+![kagent Live GKE Topology 2 E2E](docs/images/e2e_topo2_kagent.png)
+
 ## Documentation
 
 - [Blog Post 1 - Integration & Reference Architecture](docs/blog_post_1_topo2_integration.md)
@@ -52,11 +70,15 @@ cross-plane-topo2-poc/
 ├── exec-actor/                # Real gVisor actor + stateless pool binary & Dockerfile
 ├── tool-executor/             # Real async tool_executor service & Dockerfile
 ├── infer-gateway/             # Real Pub/Sub + SSE Frame-1 + KV prefetch adapter & Dockerfile
+├── chat-gateway/              # Real OpenAI + A2A External Brain gateway over xplane
+├── adk-agent/                 # Real google/adk-web LlmAgent + async xplane tool callbacks
 ├── deploy/gke/
 │   ├── setup-pubsub.sh        # Provision GCP Pub/Sub topics/subs + Workload Identity IAM
 │   ├── 00-namespace-and-pool.yaml
 │   ├── 01-llmd-async-and-gateway.yaml
 │   ├── 02-tool-executor-and-xplane.yaml
+│   ├── 03-chat-gateway-and-frontends.yaml
+│   ├── 04-kagent/             # kagent Helm values, Agent CRD, and install.sh
 │   └── deploy.sh              # Build, push, register ATE resources, and deploy stack
 ├── bench/
 │   ├── run_live_gke_topo2_bench.py  # Live Pub/Sub E2E check + 12-cell capacity sweep

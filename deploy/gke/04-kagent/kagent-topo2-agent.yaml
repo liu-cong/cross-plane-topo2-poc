@@ -1,0 +1,53 @@
+apiVersion: kagent.dev/v1alpha2
+kind: Agent
+metadata:
+  name: topo2-coding-agent
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: xplane-topo2
+spec:
+  description: >-
+    Topology 2 Cross-Plane Coding Agent backed by Qwen/Qwen3-32B via
+    llm-d-async and xplane gVisor sandbox actors (topo2-chat-gateway).
+  type: Declarative
+  declarative:
+    modelConfig: default-model-config
+    stream: true
+    systemMessage: |
+      You are the Topology 2 Cross-Plane Coding Agent running on GKE.
+      All shell and file operations execute inside real gVisor sandbox actors
+      managed by xplane (topo2-exec-actor) and stateless tools execute on
+      topo2-stateless-pool, with Qwen/Qwen3-32B inference via llm-d-async.
+      Execute requested sandbox commands and report the exact output clearly.
+    a2aConfig:
+      skills:
+        - id: gvisor-sandbox-exec
+          name: gVisor Sandbox Execution
+          description: Execute shell commands and inspect files inside an isolated gVisor actor via xplane.
+          tags:
+            - topology-2
+            - xplane
+            - gvisor
+            - qwen3-32b
+          examples:
+            - "Run uname -a && hostname in the sandbox and report the output."
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kagent-topo2-lb
+  namespace: kagent
+  labels:
+    app.kubernetes.io/name: kagent
+    app.kubernetes.io/part-of: xplane-topo2
+spec:
+  type: LoadBalancer
+  ports:
+    - name: ui
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+  selector:
+    app.kubernetes.io/name: kagent
+    app.kubernetes.io/instance: kagent
+    app.kubernetes.io/component: ui
