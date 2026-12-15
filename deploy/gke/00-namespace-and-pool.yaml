@@ -1,0 +1,286 @@
+# Topology 2 GKE PoC: Namespace, ServiceAccounts (with Workload Identity),
+# Fixed 4-slot gVisor WorkerPool, Stateless Tool Pod Pool, and Bench Driver.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: xplane-topo2
+  labels:
+    app.kubernetes.io/part-of: xplane-topo2
+    ate.dev/api-access: "true"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: xplane
+  namespace: xplane-topo2
+  labels:
+    app.kubernetes.io/part-of: xplane-topo2
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tool-executor
+  namespace: xplane-topo2
+  labels:
+    app.kubernetes.io/part-of: xplane-topo2
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: bench-driver
+  namespace: xplane-topo2
+  labels:
+    app.kubernetes.io/part-of: xplane-topo2
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: llm-d-async
+  namespace: xplane-topo2
+  labels:
+    app.kubernetes.io/part-of: xplane-topo2
+  annotations:
+    iam.gke.io/gcp-service-account: "${PUBSUB_GSA_EMAIL}"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: infer-gateway
+  namespace: xplane-topo2
+  labels:
+    app.kubernetes.io/part-of: xplane-topo2
+  annotations:
+    iam.gke.io/gcp-service-account: "${PUBSUB_GSA_EMAIL}"
+---
+# Fixed-capacity 4-slot gVisor WorkerPool matching xplane-bench-pool exactly:
+# 2 worker pods x (4 vCPU / 8448 MiB) -> 4 concurrent RUNNING actor slots
+# at 2000m CPU / 4 GiB per topo2-exec-actor.
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: topo2-gvisor-pool
+  namespace: xplane-topo2
+  labels:
+    app.kubernetes.io/part-of: xplane-topo2
+    workload: xplane-topo2
+spec:
+  replicas: 2
+  sandboxClasses:
+    - name: gvisor
+  workerImage: ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.0.0@sha256:f8987236c6256f58c4b2625e543b43f4ae4bdded6ee6821c03d966effb7c0f17
+  template:
+    nodeSelector:
+      cloud.google.com/gke-nodepool: default-pool
+    resources:
+      requests:
+        cpu: "2"
+        memory: 8Gi
+      limits:
+        cpu: "4"
+        memory: 8448Mi
+---
+# In-cluster stateless tool pool serving O3 stateless tools (WebSearch,
+# WebFetch, TodoWrite, AskUserQuestion, update_plan) without consuming gVisor
+# actor slots or waking suspended actors.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: topo2-stateless-pool
+  namespace: xplane-topo2
+  labels:
+    app: topo2-stateless-pool
+    app.kubernetes.io/part-of: xplane-topo2
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: topo2-stateless-pool
+  template:
+    metadata:
+      labels:
+        app: topo2-stateless-pool
+        app.kubernetes.io/part-of: xplane-topo2
+    spec:
+      nodeSelector:
+        cloud.google.com/gke-nodepool: default-pool
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: stateless-worker
+          image: "${EXEC_ACTOR_IMAGE}"
+          imagePullPolicy: Always
+          args:
+            - --addr=:8080
+            - --ready-addr=
+            - --mode=stateless
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: topo2-stateless-pool
+  namespace: xplane-topo2
+  labels:
+    app: topo2-stateless-pool
+    app.kubernetes.io/part-of: xplane-topo2
+spec:
+  type: ClusterIP
+  selector:
+    app: topo2-stateless-pool
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+---
+# In-cluster benchmark driver pod with SPIFFE mTLS credentials, ATE API token,
+# and ClusterIP Service on :18080 for xplane async callback delivery.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bench-driver
+  namespace: xplane-topo2
+  labels:
+    app: bench-driver
+    app.kubernetes.io/part-of: xplane-topo2
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bench-driver
+  template:
+    metadata:
+      labels:
+        app: bench-driver
+        app.kubernetes.io/part-of: xplane-topo2
+    spec:
+      serviceAccountName: bench-driver
+      nodeSelector:
+        cloud.google.com/gke-nodepool: default-pool
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: driver
+          image: us-central1-docker.pkg.dev/conliu-gke-dev/llm-d/xplane-bench-actor@sha256:dbfd458590fc9ff48be4766af24c5205eeefbeccfce5b704255752dfe1061e8c
+          imagePullPolicy: IfNotPresent
+          command: ["sleep", "infinity"]
+          ports:
+            - name: callbacks
+              containerPort: 18080
+              protocol: TCP
+          env:
+            - name: ATESPACE
+              value: xplane-topo2
+            - name: ACTOR_TEMPLATE
+              value: topo2-exec-actor
+            - name: ATENET_ADDR
+              value: atenet-router.ate-system.svc:443
+            - name: ROUTER_CERT_DIR
+              value: /run/router-client
+            - name: ATE_API_ENDPOINT
+              value: api.ate-system.svc:443
+            - name: ATE_TOKEN_FILE
+              value: /var/run/ate/token
+            - name: XPLANE_DATA_URL
+              value: http://xplane.xplane-topo2.svc.cluster.local:8080
+            - name: XPLANE_ADMIN_URL
+              value: http://xplane.xplane-topo2.svc.cluster.local:9090
+            - name: INFER_GATEWAY_URL
+              value: http://infer-gateway.xplane-topo2.svc.cluster.local:8080
+            - name: TOOL_EXECUTOR_URL
+              value: http://tool-executor.xplane-topo2.svc.cluster.local:8080
+            - name: CALLBACK_BASE_URL
+              value: http://bench-driver.xplane-topo2.svc.cluster.local:18080
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: router-client
+              mountPath: /run/router-client
+              readOnly: true
+            - name: ate-api
+              mountPath: /var/run/ate
+              readOnly: true
+      volumes:
+        - name: router-client
+          projected:
+            sources:
+              - podCertificate:
+                  signerName: podidentity.podcert.ate.dev/identity
+                  keyType: ECDSAP256
+                  credentialBundlePath: credential-bundle.pem
+              - clusterTrustBundle:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: live
+                  path: router-ca.pem
+        - name: ate-api
+          projected:
+            sources:
+              - clusterTrustBundle:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: live
+                  path: ca.crt
+              - serviceAccountToken:
+                  audience: api.ate-system.svc
+                  path: token
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bench-driver
+  namespace: xplane-topo2
+  labels:
+    app: bench-driver
+    app.kubernetes.io/part-of: xplane-topo2
+spec:
+  type: ClusterIP
+  selector:
+    app: bench-driver
+  ports:
+    - name: callbacks
+      port: 18080
+      targetPort: callbacks
+      protocol: TCP

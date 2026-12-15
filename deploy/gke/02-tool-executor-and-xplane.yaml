@@ -1,0 +1,296 @@
+# Topology 2 Execution Plane & Orchestrator:
+#   - tool-executor (:8080) with SPIFFE mTLS to atenet-router.ate-system.svc:443
+#     and ATE token auth to ateapi-http-bridge (:8089).
+#   - xplane (@5be6240, :8080 data / :9090 admin) + ateapi-http-bridge (:8089)
+#     sidecar running in Topology 2 mode (async-gateway + tool-executor +
+#     session-control KV backend).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tool-executor
+  namespace: xplane-topo2
+  labels:
+    app: tool-executor
+    app.kubernetes.io/part-of: xplane-topo2
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: tool-executor
+  template:
+    metadata:
+      labels:
+        app: tool-executor
+        app.kubernetes.io/part-of: xplane-topo2
+    spec:
+      serviceAccountName: tool-executor
+      nodeSelector:
+        cloud.google.com/gke-nodepool: default-pool
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: tool-executor
+          image: "${TOOL_EXECUTOR_IMAGE}"
+          imagePullPolicy: Always
+          args:
+            - --addr=:8080
+            - --atespace=xplane-topo2
+            - --atenet-url=https://atenet-router.ate-system.svc:443
+            - --router-cert-dir=/run/router-client
+            - --stateless-pool-url=http://topo2-stateless-pool.xplane-topo2.svc.cluster.local:8080
+            - --ate-bridge-url=http://xplane.xplane-topo2.svc.cluster.local:8089
+            - --ate-token-file=/var/run/ate/token
+            - --dataset-path=/etc/tracelab/replay_sessions.jsonl.gz
+            - --control-timeout=30s
+            - --exec-timeout=120s
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: router-client
+              mountPath: /run/router-client
+              readOnly: true
+            - name: ate-api
+              mountPath: /var/run/ate
+              readOnly: true
+            - name: tracelab-dataset
+              mountPath: /etc/tracelab
+              readOnly: true
+      volumes:
+        - name: router-client
+          projected:
+            sources:
+              - podCertificate:
+                  signerName: podidentity.podcert.ate.dev/identity
+                  keyType: ECDSAP256
+                  credentialBundlePath: credential-bundle.pem
+              - clusterTrustBundle:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: live
+                  path: router-ca.pem
+        - name: ate-api
+          projected:
+            sources:
+              - clusterTrustBundle:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: live
+                  path: ca.crt
+              - serviceAccountToken:
+                  audience: api.ate-system.svc
+                  path: token
+        - name: tracelab-dataset
+          configMap:
+            name: tracelab-replay-dataset
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tool-executor
+  namespace: xplane-topo2
+  labels:
+    app: tool-executor
+    app.kubernetes.io/part-of: xplane-topo2
+spec:
+  type: ClusterIP
+  selector:
+    app: tool-executor
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: xplane
+  namespace: xplane-topo2
+  labels:
+    app: xplane
+    app.kubernetes.io/part-of: xplane-topo2
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: xplane
+  template:
+    metadata:
+      labels:
+        app: xplane
+        app.kubernetes.io/part-of: xplane-topo2
+    spec:
+      serviceAccountName: xplane
+      nodeSelector:
+        cloud.google.com/gke-nodepool: default-pool
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: ateapi-http-bridge
+          image: "${ATEAPI_BRIDGE_IMAGE}"
+          imagePullPolicy: IfNotPresent
+          args:
+            - --addr=:8089
+            - --endpoint=api.ate-system.svc:443
+            - --token-file=/var/run/ate/token
+            - --timeout=30s
+          ports:
+            - name: bridge
+              containerPort: 8089
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: bridge
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: ate-api
+              mountPath: /var/run/ate
+              readOnly: true
+        - name: xplane
+          image: "${XPLANE_IMAGE}"
+          imagePullPolicy: IfNotPresent
+          args:
+            - --addr=:8080
+            - --admin-addr=:9090
+            - --infer-mode=async-gateway
+            - --actor-backend=tool-executor
+            - --kv-backend=session-control
+            - --infer-url=http://infer-gateway.xplane-topo2.svc.cluster.local:8080
+            - --tool-url=http://tool-executor.xplane-topo2.svc.cluster.local:8080
+            - --session-control-url=http://infer-gateway.xplane-topo2.svc.cluster.local:8080
+            - --self-url=http://xplane.xplane-topo2.svc.cluster.local:8080
+            - --atespace=xplane-topo2
+            - --atespaces=xplane-topo2
+            - --prewarm-mode=frame1
+            - --callback-allowlist=*.xplane-topo2.svc.cluster.local,*.xplane-topo2.svc
+            - --callback-allow-cidr=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,34.118.0.0/16
+            - --suspend-threshold-ms=500
+            - --kv-offload-threshold-ms=1500
+            - --stop-grace=2s
+            - --control-timeout=15s
+            - --sync-timeout=5m
+            - --drain-delay=2s
+            - --shutdown-grace=25s
+          ports:
+            - name: data
+              containerPort: 8080
+              protocol: TCP
+            - name: admin
+              containerPort: 9090
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: ate-api
+              mountPath: /var/run/ate
+              readOnly: true
+      volumes:
+        - name: ate-api
+          projected:
+            sources:
+              - clusterTrustBundle:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: live
+                  path: ca.crt
+              - serviceAccountToken:
+                  audience: api.ate-system.svc
+                  path: token
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: xplane
+  namespace: xplane-topo2
+  labels:
+    app: xplane
+    app.kubernetes.io/part-of: xplane-topo2
+spec:
+  type: ClusterIP
+  selector:
+    app: xplane
+  ports:
+    - name: data
+      port: 8080
+      targetPort: data
+      protocol: TCP
+    - name: admin
+      port: 9090
+      targetPort: admin
+      protocol: TCP
+    - name: bridge
+      port: 8089
+      targetPort: bridge
+      protocol: TCP
