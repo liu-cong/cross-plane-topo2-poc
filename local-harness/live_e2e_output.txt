@@ -1,0 +1,93 @@
+==============================================================================
+Topology 2 Version 1: Local Native CLI -> Remote GKE Cloud Sandbox [LIVE-GKE]
+==============================================================================
+Timestamp (UTC) : 2026-12-15T04:35:22Z
+Session ID      : local-cli-v1-20261215043518
+Target Actor    : xplane-topo2/agent-8918f7c2
+xplane Data URL : http://127.0.0.1:18080 (port-forwarded to xplane.xplane-topo2.svc:8080)
+xplane Admin URL: http://127.0.0.1:18090 (port-forwarded to xplane.xplane-topo2.svc:9090)
+Tool Bridge URL : http://127.0.0.1:18081 (port-forwarded to topo2-chat-gateway:8080)
+Upstream Model  : Qwen/Qwen3-32B
+
+[1/5] Live xplane Optimization Config:
+      O1 suspend=True | O2 frame1=True (mode=frame1) | O3 stateless=True | O4 kv_offload=True
+
+[2/5] Ensured live gVisor actor: xplane-topo2/agent-8918f7c2 (template=topo2-exec-actor, 709.2 ms)
+
+[3/5] Verifying local MCP stdio bridge (run_sandbox_shell, read_sandbox_file, web_search_stateless):
+      MCP server=xplane-topo2-mcp-bridge v1.0.0 | tools/list=['run_sandbox_shell', 'read_sandbox_file', 'web_search_stateless']
+      tools/call run_sandbox_shell -> route=substrate-actor actor=xplane-topo2/agent-8918f7c2 exec=13.91ms wake=127.59ms output='mcp-bridge-live-ok'
+
+[4/5] Running Live Multi-Turn Local Harness Session (xplane Sync-to-Async + MCP stdio):
+      Registered canonical MCP tools for O2 Frame-1: ['Bash', 'Read', 'WebSearch']
+
+--- User Turn 1 ---
+User> Step 1: Call `Bash` to run `uname -a && hostname && echo 'topo2-v1-state-persisted' > /workspace/v1_proof.txt` in the remote gVisor sandbox. Wait for the result before summarizing.
+  [LLM #1] HTTP 200 (5891.1 ms | prompt=481 tok, completion=300 tok | X-LLM-Wait-Estimate-Ms=16833.33 | bridge=sync-to-async)
+  [MCP tools/call] Bash({"command": "uname -a && hostname && echo 'topo2-v1-state-persisted' > /workspace/v1_proof.txt"})
+    -> route=substrate-actor | stateful=True | actor=xplane-topo2/agent-8918f7c2 | exec=17.34ms | wake=8.82ms | was_prewarmed=True | bridge_wall=459.23ms
+    -> stdout: Linux actor 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 x86_64 GNU/Linux | actor
+  [LLM #2] HTTP 200 (6119.3 ms | prompt=650 tok, completion=317 tok | X-LLM-Wait-Estimate-Ms=16835.75 | bridge=sync-to-async)
+Assistant> The command executed successfully in the remote gVisor sandbox:
+1. System info: `Linux actor 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 x86_64 GNU/Linux`
+2. Hostname: `actor`
+3. Created `/workspace/v1_proof.txt` with content "topo2-v1-state-persisted"
+
+Execution metrics:
+- Duration: 17.34ms
+- Wake wait: 8.82ms
+- Actor was prewarmed (no cold start)
+
+--- User Turn 2 ---
+User> Step 2: Now call `WebSearch` with query `'xplane topology 2 stateless pool'` to test O3 stateless routing without waking the gVisor sandbox.
+  [LLM #3] HTTP 200 (5026.1 ms | prompt=826 tok, completion=256 tok | X-LLM-Wait-Estimate-Ms=16841.25 | bridge=sync-to-async)
+  [MCP tools/call] WebSearch({"query": "xplane topology 2 stateless pool"})
+    -> route=stateless-pod-pool | stateful=False | actor=xplane-topo2/agent-8918f7c2 | exec=0.03ms | wake=0ms | was_prewarmed=False | bridge_wall=437.36ms
+    -> stdout: {"executed":"stateless-pod-pool","pod":"topo2-stateless-pool-6c566d7bbf-q82j9","query":"xplane topology 2 stateless pool","results":[{"snippet":"Indexed technical summary for query \"xplane topology 2 stateless pool\" served by stateless po
+  [LLM #4] HTTP 200 (9073.7 ms | prompt=1125 tok, completion=481 tok | X-LLM-Wait-Estimate-Ms=16851.21 | bridge=sync-to-async)
+Assistant> The `WebSearch` for "xplane topology 2 stateless pool" executed instantly via the **stateless-pod-pool** (pod `topo2-stateless-pool-6c566d7bbf-q82j9`) with 0 wake wait, returning:
+
+1. **Kubernetes Gateway API Inference Extension and llm-d-async Reference**  
+   *Snippet*: Indexed technical summary for the query, served by the stateless pool pod.
+
+2. **Agent Substrate gVisor Snapshot and Restore Operations**  
+   *Snippet*: Explains memory-fidelity snapshots for preserving workspace state during long LLM inference waits.
+
+This demonstrates stateless routing efficiency for documentation queries without interacting with the gVisor sandbox.
+
+--- User Turn 3 ---
+User> Step 3: Now call `Read` on `/workspace/v1_proof.txt` to verify that our gVisor sandbox filesystem persisted cleanly across mid-turn O1 suspend and O2 Frame-1 restore, then give a concise final summary.
+  [LLM #5] HTTP 200 (8106.0 ms | prompt=1338 tok, completion=427 tok | X-LLM-Wait-Estimate-Ms=16860.33 | bridge=sync-to-async)
+  [MCP tools/call] Read({"path": "/workspace/v1_proof.txt"})
+    -> route=substrate-actor | stateful=True | actor=xplane-topo2/agent-8918f7c2 | exec=1.2ms | wake=8.43ms | was_prewarmed=True | bridge_wall=428.16ms
+    -> stdout: topo2-v1-state-persisted
+  [LLM #6] HTTP 200 (7377.3 ms | prompt=1449 tok, completion=387 tok | X-LLM-Wait-Estimate-Ms=16862.71 | bridge=sync-to-async)
+Assistant> The `Read` operation confirmed `/workspace/v1_proof.txt` content:  
+`topo2-v1-state-persisted`  
+
+Execution metrics:  
+- Duration: 1.2ms  
+- Wake wait: 8.43ms  
+- Actor was prewarmed (state persisted cleanly)  
+
+**Final Summary**:  
+The gVisor sandbox filesystem retained state across mid-turn O1 suspend and O2 Frame-1 restore, verified by persistent file content and prewarm status. Stateless routing (Step 2) and stateful sandbox persistence (Steps 1-3) both functioned as expected.
+
+[5/5] Live xplane:9090/v1alpha/metrics Delta (Before -> After):
+      Total tokens: prompt=5869, completion=2168
+      sync_requests_bridged       :     0 ->     6 (delta = +6)
+      tool_requests_proxied       :   269 ->   273 (delta = +4)
+      actor_suspends_triggered    :   297 ->   301 (delta = +4)
+      actor_prewarms_triggered    :    59 ->    61 (delta = +2)
+      stateless_prewarms_skipped  :    48 ->    49 (delta = +1)
+      kv_offloads_triggered       :   183 ->   186 (delta = +3)
+      kv_prefetches_triggered     :    78 ->    81 (delta = +3)
+      control_errors_fail_open    :     0 ->     0 (delta = +0)
+      p50_proxy_hop_ms            : 0.75 ms (p95 = 3.4 ms)
+      breakers                    : infer=closed, tool=closed
+
+VERIFICATION PASSED: Live Version 1 Local CLI -> Cloud Dual-Plane E2E Verified!
+  - Real xplane Sync-to-Async /v1/chat/completions -> 8x A100 Qwen/Qwen3-32B
+  - Real MCP stdio bridge -> xplane /v1/tools/execute -> gVisor actor + stateless pool
+  - Real O1 suspend + O2 Frame-1 pre-warm + O3 stateless bypass + persisted /workspace state
+  - Zero fail-open control errors, zero circuit breaker trips

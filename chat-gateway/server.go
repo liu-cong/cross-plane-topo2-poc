@@ -275,6 +275,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleModels(w)
 	case trimmed == "/v1/chat/completions" && r.Method == http.MethodPost:
 		s.handleChatCompletions(w, r)
+	case trimmed == "/v1/tools/execute" && r.Method == http.MethodPost:
+		s.handleSyncToolExecute(w, r)
+	case trimmed == "/v1/actors/ensure" && r.Method == http.MethodPost:
+		s.handleEnsureActor(w, r)
 	case trimmed == "/callbacks/infer" && r.Method == http.MethodPost:
 		s.handleInferCallback(w, r)
 	case trimmed == "/callbacks/tool" && r.Method == http.MethodPost:
@@ -535,6 +539,188 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	writeSSEChunk(map[string]any{}, "stop")
 	_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	flusher.Flush()
+}
+
+type ensureActorRequest struct {
+	SessionID string `json:"session_id"`
+	ActorID   string `json:"actor_id,omitempty"`
+}
+
+type syncToolExecRequest struct {
+	SessionID string          `json:"session_id"`
+	ActorID   string          `json:"actor_id,omitempty"`
+	TurnIndex int             `json:"turn_index,omitempty"`
+	ToolName  string          `json:"tool_name"`
+	ArgsJSON  string          `json:"args_json,omitempty"`
+	Args      json.RawMessage `json:"args,omitempty"`
+}
+
+func (s *Server) resolveRequestedActor(r *http.Request, sessionID, bodyActorID string) (string, string, error) {
+	raw := strings.TrimSpace(bodyActorID)
+	if raw == "" {
+		raw = strings.TrimSpace(r.Header.Get(headerTargetActor))
+	}
+	if raw == "" {
+		name := deriveActorName(sessionID)
+		return name, s.atespace + "/" + name, nil
+	}
+	as := s.atespace
+	name := raw
+	if strings.Contains(raw, "/") {
+		parts := strings.Split(raw, "/")
+		if len(parts) != 2 {
+			return "", "", fmt.Errorf("invalid actor_id %q: expected <atespace>/<actor> or <actor>", raw)
+		}
+		as = strings.TrimSpace(parts[0])
+		name = strings.TrimSpace(parts[1])
+		if as != s.atespace {
+			return "", "", fmt.Errorf("actor atespace %q does not match allowed atespace %q", as, s.atespace)
+		}
+	}
+	if !validNameRE.MatchString(name) {
+		return "", "", fmt.Errorf("invalid actor name %q", name)
+	}
+	return name, as + "/" + name, nil
+}
+
+func canonicalizeToolName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "run_sandbox_shell":
+		return "Bash"
+	case "read_sandbox_file":
+		return "Read"
+	case "write_sandbox_file":
+		return "Write"
+	case "web_search_stateless":
+		return "WebSearch"
+	default:
+		return trimmed
+	}
+}
+
+func isStatefulToolName(toolName string) bool {
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "bash", "edit", "write", "read", "grep", "glob",
+		"shell", "shell_command", "exec_command", "multiedit",
+		"notebookedit", "apply_patch", "write_stdin", "exec", "run", "view_image":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) handleEnsureActor(w http.ResponseWriter, r *http.Request) {
+	raw, err := readBoundedBody(r, s.maxBodyBytes)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, openAIError(err.Error(), "invalid_request_error"))
+		return
+	}
+	var req ensureActorRequest
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, openAIError(fmt.Sprintf("invalid JSON: %v", err), "invalid_request_error"))
+			return
+		}
+	}
+	sessionID := strings.TrimSpace(req.SessionID)
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(r.Header.Get(headerAgentSessionID))
+	}
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(r.Header.Get(headerSessionID))
+	}
+	if !isUsableSessionID(sessionID) {
+		writeJSON(w, http.StatusBadRequest, openAIError("session_id is required", "invalid_request_error"))
+		return
+	}
+	actorName, actorRef, err := s.resolveRequestedActor(r, sessionID, req.ActorID)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, openAIError(err.Error(), "invalid_request_error"))
+		return
+	}
+	if err := s.ensureActor(r.Context(), actorName); err != nil {
+		s.errorsTotal.Add(1)
+		writeJSON(w, http.StatusBadGateway, openAIError(err.Error(), "server_error"))
+		return
+	}
+	w.Header().Set(headerAgentSessionID, sessionID)
+	w.Header().Set(headerTargetActor, actorRef)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"session_id": sessionID,
+		"actor_id":   actorRef,
+		"actor_name": actorName,
+		"atespace":   s.atespace,
+		"template":   s.actorTemplate,
+	})
+}
+
+func (s *Server) handleSyncToolExecute(w http.ResponseWriter, r *http.Request) {
+	raw, err := readBoundedBody(r, s.maxBodyBytes)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, openAIError(err.Error(), "invalid_request_error"))
+		return
+	}
+	var req syncToolExecRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, openAIError(fmt.Sprintf("invalid JSON: %v", err), "invalid_request_error"))
+		return
+	}
+	sessionID := strings.TrimSpace(req.SessionID)
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(r.Header.Get(headerAgentSessionID))
+	}
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(r.Header.Get(headerSessionID))
+	}
+	if !isUsableSessionID(sessionID) {
+		writeJSON(w, http.StatusBadRequest, openAIError("session_id is required", "invalid_request_error"))
+		return
+	}
+	canonicalTool := canonicalizeToolName(req.ToolName)
+	if canonicalTool == "" {
+		writeJSON(w, http.StatusBadRequest, openAIError("tool_name is required", "invalid_request_error"))
+		return
+	}
+	actorName, actorRef, err := s.resolveRequestedActor(r, sessionID, req.ActorID)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, openAIError(err.Error(), "invalid_request_error"))
+		return
+	}
+
+	argsJSON := strings.TrimSpace(req.ArgsJSON)
+	if argsJSON == "" && len(bytes.TrimSpace(req.Args)) > 0 {
+		argsJSON = strings.TrimSpace(string(req.Args))
+	}
+	if argsJSON == "" {
+		argsJSON = "{}"
+	}
+	var parsedArgs map[string]any
+	if err := json.Unmarshal([]byte(argsJSON), &parsedArgs); err != nil {
+		writeJSON(w, http.StatusBadRequest, openAIError(fmt.Sprintf("args_json must be a JSON object: %v", err), "invalid_request_error"))
+		return
+	}
+
+	if isStatefulToolName(canonicalTool) {
+		if err := s.ensureActor(r.Context(), actorName); err != nil {
+			s.errorsTotal.Add(1)
+			writeJSON(w, http.StatusBadGateway, openAIError(err.Error(), "server_error"))
+			return
+		}
+	}
+
+	s.toolCallsTotal.Add(1)
+	res, err := s.submitAndWaitTool(r.Context(), sessionID, actorRef, req.TurnIndex, canonicalTool, argsJSON)
+	if err != nil {
+		s.errorsTotal.Add(1)
+		writeJSON(w, http.StatusBadGateway, openAIError(err.Error(), "server_error"))
+		return
+	}
+
+	w.Header().Set(headerAgentSessionID, sessionID)
+	w.Header().Set(headerTargetActor, actorRef)
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) runAgentLoop(

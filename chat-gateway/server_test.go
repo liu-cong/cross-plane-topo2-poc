@@ -343,3 +343,79 @@ func TestHardFailureWhenXPlaneUnavailable(t *testing.T) {
 		t.Fatalf("expected 502 hard error when xplane fails, got %d", resp.StatusCode)
 	}
 }
+
+func TestSyncToolExecuteAndEnsureActor(t *testing.T) {
+	gw, ensurer, _, _ := newTestStack(t, false)
+
+	// 1. Ensure actor happy path
+	ensResp, err := http.Post(gw.URL+"/v1/actors/ensure", "application/json", strings.NewReader(`{"session_id":"local-dev-1"}`))
+	if err != nil {
+		t.Fatalf("POST /v1/actors/ensure: %v", err)
+	}
+	defer ensResp.Body.Close()
+	if ensResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(ensResp.Body)
+		t.Fatalf("expected 200 for ensure actor, got %d: %s", ensResp.StatusCode, string(raw))
+	}
+	var ensOut map[string]any
+	if err := json.NewDecoder(ensResp.Body).Decode(&ensOut); err != nil {
+		t.Fatalf("decode ensure output: %v", err)
+	}
+	actorID, _ := ensOut["actor_id"].(string)
+	if !strings.HasPrefix(actorID, "xplane-topo2/agent-") {
+		t.Fatalf("unexpected actor_id: %q", actorID)
+	}
+
+	// 2. Reject cross-atespace actor boundary violation
+	badActorResp, err := http.Post(gw.URL+"/v1/actors/ensure", "application/json", strings.NewReader(`{"session_id":"local-dev-1","actor_id":"other-ns/agent-evil"}`))
+	if err != nil {
+		t.Fatalf("POST /v1/actors/ensure bad atespace: %v", err)
+	}
+	defer badActorResp.Body.Close()
+	if badActorResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on cross-atespace actor, got %d", badActorResp.StatusCode)
+	}
+
+	// 3. Stateful tool alias run_sandbox_shell -> Bash via xplane
+	toolResp, err := http.Post(gw.URL+"/v1/tools/execute", "application/json", strings.NewReader(`{"session_id":"local-dev-1","tool_name":"run_sandbox_shell","args":{"command":"uname -a"}}`))
+	if err != nil {
+		t.Fatalf("POST /v1/tools/execute stateful: %v", err)
+	}
+	defer toolResp.Body.Close()
+	if toolResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(toolResp.Body)
+		t.Fatalf("expected 200 for sync tool execute, got %d: %s", toolResp.StatusCode, string(raw))
+	}
+	var res toolExecResult
+	if err := json.NewDecoder(toolResp.Body).Decode(&res); err != nil {
+		t.Fatalf("decode toolExecResult: %v", err)
+	}
+	if res.ToolName != "Bash" || !strings.Contains(res.Output, "Linux gvisor-4.4") {
+		t.Fatalf("unexpected stateful tool result: %+v", res)
+	}
+
+	// 4. Stateless tool alias web_search_stateless -> WebSearch skips actor creation for new session
+	beforeCount := ensurer.count()
+	slResp, err := http.Post(gw.URL+"/v1/tools/execute", "application/json", strings.NewReader(`{"session_id":"local-stateless-only","tool_name":"web_search_stateless","args":{"query":"xplane topology 2"}}`))
+	if err != nil {
+		t.Fatalf("POST /v1/tools/execute stateless: %v", err)
+	}
+	defer slResp.Body.Close()
+	if slResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(slResp.Body)
+		t.Fatalf("expected 200 for stateless tool execute, got %d: %s", slResp.StatusCode, string(raw))
+	}
+	if ensurer.count() != beforeCount {
+		t.Fatalf("stateless tool unexpectedly called EnsureActor: before=%d after=%d", beforeCount, ensurer.count())
+	}
+
+	// 5. Invalid args_json rejected with 400
+	badArgsResp, err := http.Post(gw.URL+"/v1/tools/execute", "application/json", strings.NewReader(`{"session_id":"local-dev-1","tool_name":"Bash","args_json":"not-json"}`))
+	if err != nil {
+		t.Fatalf("POST /v1/tools/execute bad args: %v", err)
+	}
+	defer badArgsResp.Body.Close()
+	if badArgsResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid args_json, got %d", badArgsResp.StatusCode)
+	}
+}
