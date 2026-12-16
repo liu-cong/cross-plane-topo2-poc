@@ -55,8 +55,7 @@ sandboxes, and `topo2-stateless-pool`:
 
 ## Documentation
 
-- [Evolution Part 1 - Local Harness, Cloud Sandbox (Version 1 CLI + MCP Bridge)](docs/blog_local_harness_remote_sandbox.md)
-- [Evolution Part 2 - From Local CLI to Cloud Multi-User (LibreChat, kagent, google/adk-web)](docs/blog_cloud_multiuser_evolution.md)
+- [Part 1 - Topology 2 Integration: Local CLI to Cloud Multi-User Frontends (LibreChat, kagent, google/adk-web)](docs/blog_local_harness_remote_sandbox.md)
 - [Blog Post 1 - Integration & Reference Architecture](docs/blog_post_1_topo2_integration.md)
 - [Blog Post 2 - Cross-Plane Optimizations & Live GKE Benchmarks](docs/blog_post_2_topo2_optimizations.md)
 - [Technical Report](docs/tech_report.md)
